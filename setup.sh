@@ -176,6 +176,9 @@ Type=simple
 # the service self-heal. The leading '-' means a no-op pkill is not a failure.
 ExecStartPre=-/bin/sh -c 'pkill -x wolfproxy 2>/dev/null; sleep 1'
 ExecStart=${BIN_PATH}
+# SIGHUP reloads the TLS certificates in place (v0.4.18+); site/routing
+# changes still need a restart.
+ExecReload=/bin/kill -HUP \$MAINPID
 WorkingDirectory=${INSTALL_DIR}
 Restart=always
 RestartSec=5

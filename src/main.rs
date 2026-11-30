@@ -77,30 +77,190 @@ where
     }
 }
 
-/// SSL Certificate resolver for SNI
-#[derive(Debug)]
-struct ServerCertResolver {
+/// The certificates the TLS listeners serve: one per server name, plus the
+/// `default_server` site's for clients that send no (or an unknown) SNI.
+#[derive(Debug, Default)]
+struct CertSet {
     certs: HashMap<String, Arc<CertifiedKey>>,
     default_cert: Option<Arc<CertifiedKey>>,
 }
 
+/// SSL Certificate resolver for SNI.
+///
+/// Holds the set behind an `ArcSwap` so SIGHUP can replace every certificate
+/// in place (`reload_certificates`) while connections keep flowing — the
+/// renewals and replicas WolfStack writes are served without a restart.
+#[derive(Debug)]
+struct ServerCertResolver {
+    current: arc_swap::ArcSwap<CertSet>,
+}
+
 impl ResolvesServerCert for ServerCertResolver {
     fn resolve(&self, client_hello: ClientHello) -> Option<Arc<CertifiedKey>> {
+        let set = self.current.load();
         if let Some(sni_hostname) = client_hello.server_name() {
-            if let Some(cert) = self.certs.get(sni_hostname) {
+            if let Some(cert) = set.certs.get(sni_hostname) {
                 return Some(cert.clone());
             }
             // Try wildcard match
             let parts: Vec<&str> = sni_hostname.split('.').collect();
             if parts.len() >= 2 {
                 let wildcard = format!("*.{}", parts[1..].join("."));
-                if let Some(cert) = self.certs.get(&wildcard) {
+                if let Some(cert) = set.certs.get(&wildcard) {
                     return Some(cert.clone());
                 }
             }
         }
-        self.default_cert.clone()
+        set.default_cert.clone()
     }
+}
+
+/// Load every SSL site's certificate from the files its server block names.
+/// Returns the set plus the server names whose files could not be loaded.
+fn load_cert_set(nginx_config: &NginxConfig) -> (CertSet, Vec<String>) {
+    let mut set = CertSet::default();
+    let mut failed = Vec::new();
+    for server in &nginx_config.servers {
+        for vhost in VirtualHost::from_server_block(server) {
+            if !vhost.ssl {
+                continue;
+            }
+            let (Some(cert_path), Some(key_path)) = (&server.ssl.certificate, &server.ssl.certificate_key) else {
+                continue;
+            };
+            match load_ssl_keys(cert_path, key_path) {
+                Ok(certified_key) => {
+                    let cert_arc = Arc::new(certified_key);
+                    for name in &vhost.server_names {
+                        if name != "_" {
+                            set.certs.insert(name.clone(), cert_arc.clone());
+                            info!("Loaded SSL certificate for {}", name);
+                        }
+                    }
+                    if vhost.default_server && set.default_cert.is_none() {
+                        set.default_cert = Some(cert_arc.clone());
+                    }
+                }
+                Err(e) => {
+                    warn!("Failed to load SSL for {:?}: {}", vhost.server_names, e);
+                    failed.extend(vhost.server_names.iter().filter(|n| *n != "_").cloned());
+                }
+            }
+        }
+    }
+    (set, failed)
+}
+
+/// Swap in a freshly loaded certificate set, keeping the running certificate
+/// for any name whose new files failed to load — a renewal caught half-way,
+/// or a typo in a path, must not turn a working site into one that hands out
+/// another site's certificate.
+fn merge_reloaded(previous: &CertSet, mut fresh: CertSet, failed: &[String]) -> (CertSet, Vec<String>) {
+    let mut kept = Vec::new();
+    for name in failed {
+        if fresh.certs.contains_key(name) {
+            continue;
+        }
+        if let Some(old) = previous.certs.get(name) {
+            fresh.certs.insert(name.clone(), old.clone());
+            kept.push(name.clone());
+        }
+    }
+    if fresh.default_cert.is_none() {
+        fresh.default_cert = previous.default_cert.clone();
+    }
+    (fresh, kept)
+}
+
+/// Has the parsed site configuration changed? Compared as JSON values, not
+/// Debug text: `upstreams` and `error_pages` are HashMaps whose Debug order
+/// differs between two maps with identical contents, which would report a
+/// change on every reload.
+fn config_changed(a: &NginxConfig, b: &NginxConfig) -> bool {
+    match (serde_json::to_value(a), serde_json::to_value(b)) {
+        (Ok(x), Ok(y)) => x != y,
+        // Can't tell: say so rather than stay quiet about a possible change.
+        _ => true,
+    }
+}
+
+/// SIGHUP: re-read the nginx config and replace the served certificates.
+///
+/// Only certificates are applied live. Routing (server blocks, locations,
+/// upstreams, listen ports) is built once at startup, so when the config has
+/// changed in any other way this says so plainly instead of pretending the
+/// change took effect — WolfStack restarts WolfProxy for site edits.
+fn reload_certificates(resolver: &ServerCertResolver, config_dir: &Path, running: &NginxConfig) {
+    let fresh_config = nginx::load_nginx_config(config_dir);
+    let (fresh, failed) = load_cert_set(&fresh_config);
+    let previous = resolver.current.load_full();
+    let (merged, kept) = merge_reloaded(&previous, fresh, &failed);
+    let count = merged.certs.len();
+    resolver.current.store(Arc::new(merged));
+    info!("SIGHUP: reloaded {} SSL certificate(s)", count);
+    if !kept.is_empty() {
+        warn!("SIGHUP: kept the previous certificate for {:?} — the new files could not be loaded", kept);
+    }
+    if config_changed(&fresh_config, running) {
+        warn!("SIGHUP: the site configuration has changed since WolfProxy started; certificates were reloaded, \
+               but routing and listen changes only take effect after `systemctl restart wolfproxy`");
+    }
+}
+
+/// SIGHUP when no HTTPS listener was opened at startup (no SSL site had a
+/// loadable certificate then). Listeners can't be added in place, so if SSL
+/// sites can now be served, a systemd-managed WolfProxy exits and lets
+/// `Restart=always` bring it back with HTTPS — the first certificate issued
+/// on a node then works without anyone restarting by hand. Outside systemd
+/// (no INVOCATION_ID, or not a child of PID 1) it never exits on its own;
+/// it says what to do.
+fn reload_without_https(config_dir: &Path) {
+    let fresh_config = nginx::load_nginx_config(config_dir);
+    let (fresh, _) = load_cert_set(&fresh_config);
+    if fresh.certs.is_empty() && fresh.default_cert.is_none() {
+        info!("SIGHUP: no SSL site has a loadable certificate; nothing to reload");
+        return;
+    }
+    // INVOCATION_ID alone isn't enough: every child of ANY systemd service
+    // inherits it (a WolfProxy started by hand from a shell inside a service
+    // would exit and never come back). The unit's main process is a direct
+    // child of the system manager, PID 1.
+    if std::env::var_os("INVOCATION_ID").is_some() && std::os::unix::process::parent_id() == 1 {
+        warn!("SIGHUP: SSL sites can now be served but no HTTPS listener is open; exiting so systemd restarts WolfProxy with HTTPS");
+        std::process::exit(0);
+    }
+    warn!("SIGHUP: SSL sites can now be served but no HTTPS listener is open; restart WolfProxy to serve them");
+}
+
+/// Listen for SIGHUP for the life of the process and reload certificates on
+/// each one (`systemctl reload wolfproxy` / `systemctl kill -s HUP`).
+///
+/// Before this, SIGHUP had no handler, so its default action TERMINATED
+/// WolfProxy — and the unit had no ExecReload, so a reload was either a
+/// crash-and-restart or a silent no-op.
+fn spawn_sighup_handler(resolver: Option<Arc<ServerCertResolver>>, config_dir: PathBuf, running: NginxConfig) {
+    let mut hup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(s) => s,
+        Err(e) => {
+            error!("Could not install the SIGHUP handler ({}); certificates will only reload on restart", e);
+            return;
+        }
+    };
+    tokio::spawn(async move {
+        while hup.recv().await.is_some() {
+            let resolver = resolver.clone();
+            let config_dir = config_dir.clone();
+            let running = running.clone();
+            // Config parsing and PEM reads are blocking file I/O.
+            let done = tokio::task::spawn_blocking(move || match resolver {
+                Some(r) => reload_certificates(&r, &config_dir, &running),
+                None => reload_without_https(&config_dir),
+            }).await;
+            if let Err(e) = done {
+                error!("SIGHUP: certificate reload task failed: {}", e);
+            }
+        }
+    });
 }
 
 /// Load SSL certificates
@@ -127,8 +287,22 @@ fn load_ssl_keys(cert_path: &Path, key_path: &Path) -> anyhow::Result<CertifiedK
     
     let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&keys[0])
         .map_err(|_| anyhow::anyhow!("Invalid private key"))?;
-        
-    Ok(CertifiedKey::new(cert_chain, key))
+
+    // A file with no PEM certificate in it parses as an EMPTY chain, not an
+    // error — and an empty chain fails every handshake. Likewise a renewal
+    // caught between writing the new cert and the new key pairs a cert with
+    // the wrong key. Refuse both here, so startup reports them and a SIGHUP
+    // reload keeps the working certificate instead (merge_reloaded).
+    if cert_chain.is_empty() {
+        anyhow::bail!("No certificates found in {}", cert_path.display());
+    }
+    let certified = CertifiedKey::new(cert_chain, key);
+    match certified.keys_match() {
+        // Same rule as rustls's own CertifiedKey::from_der: an undeterminable
+        // match is not an error.
+        Ok(()) | Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::Unknown)) => Ok(certified),
+        Err(e) => anyhow::bail!("{} and {} do not belong together: {}", cert_path.display(), key_path.display(), e),
+    }
 }
 
 /// Configuration file for wolfproxy
@@ -245,7 +419,14 @@ struct AppState {
 
 /// Check if error is a common connection error (for logging purposes)
 fn is_common_connection_error(err: &dyn std::error::Error) -> bool {
-    let s = format!("{:?}", err);
+    // Match on BOTH renderings. The TLS phrases below are rustls's Display
+    // text ("received corrupt message of type InvalidContentType", "received
+    // fatal alert: BadCertificate"), while the I/O kinds are Debug names
+    // (`Custom { kind: InvalidData, error: InvalidMessage(..) }` carries no
+    // "corrupt message" at all). Matching Debug only, as before, let every
+    // scanner probe and plain-HTTP-to-443 request through as a WARN, which
+    // read like a broken certificate (klas 2026-11-30).
+    let s = format!("{:?} {}", err, err);
     s.contains("BrokenPipe") || 
     s.contains("ConnectionReset") || 
     s.contains("UnexpectedEof") ||
@@ -745,8 +926,9 @@ password = "admin"
     // Build virtual hosts map
     let mut vhosts: HashMap<String, VirtualHost> = HashMap::new();
     let mut default_vhosts: HashMap<u16, VirtualHost> = HashMap::new();
-    let mut ssl_certs: HashMap<String, Arc<CertifiedKey>> = HashMap::new();
-    let mut default_ssl_cert: Option<Arc<CertifiedKey>> = None;
+    // Certificates are loaded by the same function SIGHUP uses, so a reload
+    // can never pick certificates differently from a fresh start.
+    let (cert_set, _) = load_cert_set(&nginx_config);
     let mut http_ports: Vec<u16> = Vec::new();
     let mut https_ports: Vec<u16> = Vec::new();
     // Every server_name seen on each port, split by plain/SSL, so a port that
@@ -769,29 +951,6 @@ password = "admin"
                 http_ports.retain(|&p| p != vhost.port);
             } else if !http_ports.contains(&vhost.port) && !https_ports.contains(&vhost.port) {
                 http_ports.push(vhost.port);
-            }
-            
-            // Load SSL certificates
-            if vhost.ssl {
-                if let (Some(cert_path), Some(key_path)) = (&server.ssl.certificate, &server.ssl.certificate_key) {
-                    match load_ssl_keys(cert_path, key_path) {
-                        Ok(certified_key) => {
-                            let cert_arc = Arc::new(certified_key);
-                            for name in &vhost.server_names {
-                                if name != "_" {
-                                    ssl_certs.insert(name.clone(), cert_arc.clone());
-                                    info!("Loaded SSL certificate for {}", name);
-                                }
-                            }
-                            if vhost.default_server && default_ssl_cert.is_none() {
-                                default_ssl_cert = Some(cert_arc.clone());
-                            }
-                        }
-                        Err(e) => {
-                            warn!("Failed to load SSL for {:?}: {}", vhost.server_names, e);
-                        }
-                    }
-                }
             }
             
             // Register vhost
@@ -977,11 +1136,17 @@ password = "admin"
     }
 
     // Start HTTPS Listeners
-    if !https_ports.is_empty() && (!ssl_certs.is_empty() || default_ssl_cert.is_some()) {
-        let resolver = Arc::new(ServerCertResolver { 
-            certs: ssl_certs,
-            default_cert: default_ssl_cert,
-        });
+    let https_enabled = !https_ports.is_empty() && (!cert_set.certs.is_empty() || cert_set.default_cert.is_some());
+    let resolver = https_enabled.then(|| Arc::new(ServerCertResolver {
+        current: arc_swap::ArcSwap::from_pointee(cert_set),
+    }));
+    // Installed whether or not HTTPS is up: an unhandled SIGHUP kills the process.
+    spawn_sighup_handler(
+        resolver.clone(),
+        PathBuf::from(&config.nginx.config_dir),
+        state.nginx_config.clone(),
+    );
+    if let Some(resolver) = resolver {
         let tls_config = Arc::new(rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_cert_resolver(resolver));
@@ -1035,8 +1200,10 @@ password = "admin"
                             Ok(Err(e)) => {
                                 // Record TLS failure for firewall
                                 fw_inner.record_tls_failure(remote_addr.ip());
-                                if !is_common_connection_error(&e) {
-                                    warn!("TLS Accept Error: {}", e);
+                                if is_common_connection_error(&e) {
+                                    debug!("TLS handshake from {} failed: {}", remote_addr, e);
+                                } else {
+                                    warn!("TLS Accept Error from {}: {}", remote_addr, e);
                                 }
                                 return;
                             }
@@ -2099,6 +2266,126 @@ async fn serve_static_file(
             error!("Failed to read file {:?}: {}", path, e);
             (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file").into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tls_noise_tests {
+    use super::*;
+
+    /// tokio-rustls hands accept failures back as io::Error(InvalidData)
+    /// wrapping the rustls error — exactly the shape klas's log lines had.
+    fn tls_io(e: rustls::Error) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+    }
+
+    #[test]
+    fn scanner_and_plain_http_handshakes_are_noise() {
+        let plain_http = tls_io(rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType));
+        assert!(is_common_connection_error(&plain_http), "{}", plain_http);
+        let bad_cert = tls_io(rustls::Error::AlertReceived(rustls::AlertDescription::BadCertificate));
+        assert!(is_common_connection_error(&bad_cert), "{}", bad_cert);
+    }
+
+    #[test]
+    fn real_failures_still_warn() {
+        let e = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "bind refused");
+        assert!(!is_common_connection_error(&e));
+    }
+}
+
+#[cfg(test)]
+mod cert_reload_tests {
+    use super::*;
+
+    /// Throwaway self-signed P-256 test key + cert (CN=a.test), generated
+    /// once with `openssl req -x509 -newkey ec`. Only Arc identity matters.
+    const TEST_PEM: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQghVwchGpejOp9Wcmj
+nF59YupTx/jUTkcRN/gxuENnq5KhRANCAAScG/vOUML1wEawzry8kSg0qdYUGmkV
+rpBSQOTlZtATDTPExUGlBvdguc5RaMw1kk7OEBj2PqnR/QAkiNkqy+jb
+-----END PRIVATE KEY-----
+-----BEGIN CERTIFICATE-----
+MIIBdzCCAR2gAwIBAgIUeUp078L46/T7GMSXlrOCKSnK6hEwCgYIKoZIzj0EAwIw
+ETEPMA0GA1UEAwwGYS50ZXN0MB4XDTI2MTEzMDA4MzUwNloXDTM2MTEyNzA4MzUw
+NlowETEPMA0GA1UEAwwGYS50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
+nBv7zlDC9cBGsM68vJEoNKnWFBppFa6QUkDk5WbQEw0zxMVBpQb3YLnOUWjMNZJO
+zhAY9j6p0f0AJIjZKsvo26NTMFEwHQYDVR0OBBYEFBcIk+LSLeSQs4Z1w5ku4pDn
+YkSaMB8GA1UdIwQYMBaAFBcIk+LSLeSQs4Z1w5ku4pDnYkSaMA8GA1UdEwEB/wQF
+MAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhALRfWu6nchxiHiNUQc185GBUN4p3lmEk
+W45Mi3M3zHPMAiAttmdQ0EqKvjFIx9qYz16YHEiyAqy3vtt68nr7mfQ4ug==
+-----END CERTIFICATE-----
+";
+
+    fn key() -> Arc<CertifiedKey> {
+        let certs = rustls_pemfile::certs(&mut TEST_PEM.as_bytes()).collect::<Result<Vec<_>, _>>().unwrap();
+        let der = rustls_pemfile::private_key(&mut TEST_PEM.as_bytes()).unwrap().unwrap();
+        let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(&der).unwrap();
+        Arc::new(CertifiedKey::new(certs, signer))
+    }
+
+    #[test]
+    fn a_name_whose_new_files_fail_keeps_its_running_cert() {
+        let old_a = key();
+        let mut previous = CertSet::default();
+        previous.certs.insert("a.test".into(), old_a.clone());
+        previous.certs.insert("b.test".into(), key());
+        previous.default_cert = Some(old_a.clone());
+
+        let new_b = key();
+        let mut fresh = CertSet::default();
+        fresh.certs.insert("b.test".into(), new_b.clone());
+
+        let (merged, kept) = merge_reloaded(&previous, fresh, &["a.test".to_string()]);
+        assert_eq!(kept, vec!["a.test".to_string()]);
+        assert!(Arc::ptr_eq(&merged.certs["a.test"], &old_a), "failed reload must not drop a.test");
+        assert!(Arc::ptr_eq(&merged.certs["b.test"], &new_b), "b.test must take the renewed cert");
+        assert!(merged.default_cert.is_some(), "the default cert must survive a reload that found none");
+    }
+
+    #[test]
+    fn a_removed_site_is_not_resurrected() {
+        let mut previous = CertSet::default();
+        previous.certs.insert("gone.test".into(), key());
+        let (merged, kept) = merge_reloaded(&previous, CertSet::default(), &[]);
+        assert!(kept.is_empty());
+        assert!(!merged.certs.contains_key("gone.test"));
+    }
+
+    #[test]
+    fn an_unchanged_config_is_not_reported_as_changed() {
+        // Several upstreams: two parses build two HashMaps with different
+        // iteration orders — the Debug-text comparison flagged that.
+        let dir = std::env::temp_dir().join(format!("wp-cfgcmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sites-enabled")).unwrap();
+        let mut site = String::new();
+        for i in 0..8 {
+            site.push_str(&format!("upstream pool{i} {{ server 127.0.0.1:{}; }}\n", 9000 + i));
+        }
+        site.push_str("server {\n listen 80;\n server_name a.test;\n location / { proxy_pass http://pool0; }\n}\n");
+        std::fs::write(dir.join("sites-enabled/a"), &site).unwrap();
+        let first = nginx::load_nginx_config(&dir);
+        assert!(first.upstreams.len() >= 2, "test needs several upstreams, got {}", first.upstreams.len());
+        let second = nginx::load_nginx_config(&dir);
+        assert!(!config_changed(&first, &second));
+        std::fs::write(dir.join("sites-enabled/a"), site.replace("a.test", "b.test")).unwrap();
+        assert!(config_changed(&first, &nginx::load_nginx_config(&dir)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swapping_the_set_changes_what_new_handshakes_get() {
+        let first = key();
+        let second = key();
+        let mut set = CertSet::default();
+        set.certs.insert("a.test".into(), first.clone());
+        let resolver = ServerCertResolver { current: arc_swap::ArcSwap::from_pointee(set) };
+        assert!(Arc::ptr_eq(&resolver.current.load().certs["a.test"], &first));
+        let mut next = CertSet::default();
+        next.certs.insert("a.test".into(), second.clone());
+        resolver.current.store(Arc::new(next));
+        assert!(Arc::ptr_eq(&resolver.current.load().certs["a.test"], &second));
     }
 }
 

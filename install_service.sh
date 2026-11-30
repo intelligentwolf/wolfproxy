@@ -74,6 +74,9 @@ WorkingDirectory=${INSTALL_DIR}
 # is not treated as a failure.
 ExecStartPre=-/bin/sh -c 'pkill -x wolfproxy 2>/dev/null; sleep 1'
 ExecStart=${BINARY_PATH}
+# SIGHUP reloads the TLS certificates in place (v0.4.18+); site/routing
+# changes still need a restart.
+ExecReload=/bin/kill -HUP \$MAINPID
 Restart=always
 RestartSec=5
 Environment=RUST_LOG=info
